@@ -20,7 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -30,7 +29,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+
+private const val AI_ENDPOINT = "PASTE_CLOUDFLARE_WORKER_URL_HERE"
 
 data class ChatMessage(val text: String, val fromUser: Boolean)
 
@@ -48,21 +57,29 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         if (SpeechRecognizer.isRecognitionAvailable(this)) {
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
         }
-        setContent { MitraScreen(
-            onSpeak = { speak(it) },
-            onListen = { callback ->
-                onRecognized = callback
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                    == PackageManager.PERMISSION_GRANTED) startListening()
-                else askAudioPermission.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        ) }
+        setContent {
+            MitraScreen(
+                onSpeak = { speak(it) },
+                onAskAI = { history, callback ->
+                    lifecycleScope.launch {
+                        val answer = withContext(Dispatchers.IO) {
+                            MitraApi.ask(AI_ENDPOINT, history)
+                        }
+                        callback(answer)
+                    }
+                },
+                onListen = { callback ->
+                    onRecognized = callback
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED) startListening()
+                    else askAudioPermission.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            )
+        }
     }
 
     override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("hi", "IN")
-        }
+        if (status == TextToSpeech.SUCCESS) tts?.language = Locale("hi", "IN")
     }
 
     private fun speak(text: String) {
@@ -73,8 +90,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val recognizer = speechRecognizer ?: return
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle?) {
-                val words = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
+                val words = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                 if (!words.isNullOrBlank()) onRecognized?.invoke(words)
             }
             override fun onReadyForSpeech(params: Bundle?) {}
@@ -102,10 +118,54 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 }
 
+private object MitraApi {
+    fun ask(endpoint: String, history: List<ChatMessage>): String {
+        if (!endpoint.startsWith("https://") || endpoint.contains("PASTE_")) {
+            return "Real AI connect karne ke liye secure backend ka URL set karna baaki hai. Abhi app demo mode mein hai."
+        }
+        var connection: HttpURLConnection? = null
+        return try {
+            val messages = JSONArray()
+            history.takeLast(12).forEach { message ->
+                messages.put(JSONObject().apply {
+                    put("role", if (message.fromUser) "user" else "model")
+                    put("text", message.text)
+                })
+            }
+            val payload = JSONObject().put("messages", messages).toString()
+            connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15000
+                readTimeout = 45000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            connection.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val stream = if (connection.responseCode in 200..299) connection.inputStream else connection.errorStream
+            val responseText = stream.bufferedReader().use { it.readText() }
+            val json = JSONObject(responseText)
+            if (connection.responseCode in 200..299) {
+                json.optString("reply").ifBlank { "Mujhe jawab nahi mila. Dobara try kijiye." }
+            } else {
+                "AI service error: " + json.optString("error", "Please try again.")
+            }
+        } catch (error: Exception) {
+            "AI se connect nahi ho paaya. Internet aur backend URL check kijiye."
+        } finally {
+            connection?.disconnect()
+        }
+    }
+}
+
 @Composable
-fun MitraScreen(onSpeak: (String) -> Unit, onListen: ((String) -> Unit) -> Unit) {
+fun MitraScreen(
+    onSpeak: (String) -> Unit,
+    onAskAI: (List<ChatMessage>, (String) -> Unit) -> Unit,
+    onListen: ((String) -> Unit) -> Unit
+) {
     var input by remember { mutableStateOf("") }
     var listening by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
     val messages = remember {
         mutableStateListOf(
             ChatMessage("Namaste! Main Mitra AI hoon. Aap mujhse Hindi, English ya Odia mein baat kar sakte hain. 😊", false)
@@ -117,26 +177,18 @@ fun MitraScreen(onSpeak: (String) -> Unit, onListen: ((String) -> Unit) -> Unit)
 
     fun sendMessage(raw: String) {
         val clean = raw.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty() || loading) return
         messages.add(ChatMessage(clean, true))
         input = ""
-        val reply = when {
-            clean.contains("hello", true) || clean.contains("hi", true) ||
-                clean.contains("namaste", true) || clean.contains("ନମସ୍କାର") ->
-                "Hello! 😊 Bataiye, aaj main aapki kya help kar sakti hoon?"
-            clean.contains("name", true) || clean.contains("naam", true) ->
-                "Mera naam Mitra AI hai. Main aapki voice aur text assistant hoon."
-            clean.contains("odia", true) || clean.contains("ଓଡ଼ିଆ") ->
-                "Mu apananku sahajya karibaku ethare achhi! Apana kana janibaku chahanti?"
-            else ->
-                "Main aapki baat samajhne ki koshish kar rahi hoon. Filhaal main demo mode mein hoon; real AI jawab ke liye secure AI service connect karni hogi."
-        }
-        messages.add(ChatMessage(reply, false))
+        loading = true
+        onAskAI(messages.toList(), { reply ->
+            messages.add(ChatMessage(reply, false))
+            loading = false
+            onSpeak(reply)
+        })
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(bg).padding(18.dp)
-    ) {
+    Column(modifier = Modifier.fillMaxSize().background(bg).padding(18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(shape = CircleShape, color = accent.copy(alpha = 0.18f), modifier = Modifier.size(48.dp)) {
                 Box(contentAlignment = Alignment.Center) {
@@ -146,10 +198,10 @@ fun MitraScreen(onSpeak: (String) -> Unit, onListen: ((String) -> Unit) -> Unit)
             Spacer(Modifier.width(12.dp))
             Column {
                 Text("Mitra AI", color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-                Text("Your voice + chat companion", color = Color(0xFFADB8D2), fontSize = 12.sp)
+                Text("Voice + AI chat", color = Color(0xFFADB8D2), fontSize = 12.sp)
             }
             Spacer(Modifier.weight(1f))
-            Text("● Online", color = Color(0xFF72D6A0), fontSize = 12.sp)
+            Text(if (loading) "● Thinking" else "● Ready", color = if (loading) Color(0xFFFFCC80) else Color(0xFF72D6A0), fontSize = 12.sp)
         }
         Spacer(Modifier.height(18.dp))
         Surface(color = panel, shape = RoundedCornerShape(22.dp), modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -170,6 +222,9 @@ fun MitraScreen(onSpeak: (String) -> Unit, onListen: ((String) -> Unit) -> Unit)
                             Text(msg.text, color = Color.White, modifier = Modifier.padding(13.dp), fontSize = 15.sp)
                         }
                     }
+                }
+                if (loading) item {
+                    Text("Mitra soch rahi hai…", color = Color(0xFFADB8D2), fontSize = 12.sp)
                 }
             }
         }
@@ -195,18 +250,15 @@ fun MitraScreen(onSpeak: (String) -> Unit, onListen: ((String) -> Unit) -> Unit)
                 listening = true
                 onListen { heard ->
                     listening = false
-                    if (heard.isNotBlank()) {
-                        input = heard
-                        sendMessage(heard)
-                    }
+                    if (heard.isNotBlank()) sendMessage(heard)
                 }
-            }) {
+            }, enabled = !loading) {
                 Icon(Icons.Default.Mic, contentDescription = "Voice input", tint = if (listening) Color(0xFF72D6A0) else accent)
             }
-            IconButton(onClick = { sendMessage(input) }) {
+            IconButton(onClick = { sendMessage(input) }, enabled = !loading) {
                 Icon(Icons.Default.Send, contentDescription = "Send", tint = accent)
             }
         }
-        Text("Demo build • Voice recognition may use your phone's speech service", color = Color(0xFF7F8AA5), fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp))
+        Text("AI connection requires your private backend setup • Voice recognition uses phone speech service", color = Color(0xFF7F8AA5), fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp))
     }
 }
